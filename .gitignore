@@ -1,0 +1,23 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Linter / type checker / test caches
+.ruff_cache/
+.mypy_cache/
+.pytest_cache/
+
+# Virtual environments
+.venv
+
+# Local environment / secrets — never commit
+mise.local.toml
+.env
+
+# Editors
+.vscode
+.idea

@@ -1,0 +1,31 @@
+[tools]
+python = "3.14"
+uv = "latest"
+
+
+[settings]
+python.uv_venv_auto = "create|source"
+
+############## AGENT ##############
+
+[tasks.agent]
+description = "Launch OpenCode with a model profile (omit profile for interactive picker; or pass serve / stop-proxy / list-profiles)"
+run = "python -m agent"
+
+[tasks.serve]
+description = "Start the local HTTP API (default 127.0.0.1:8100) for other projects"
+run = "python -m agent serve"
+
+[tasks.stop-proxy]
+description = "Stop the running NVIDIA rate-limit proxy"
+run = "python -m agent stop-proxy"
+
+############## QUALITY ##############
+
+[tasks.test]
+description = "Run the automated test suite"
+run = "uv run pytest"
+
+[tasks.check]
+description = "Run tests, lint, and type checks"
+run = "uv run pytest -q && uv run ruff check && uv run mypy src/"

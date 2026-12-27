@@ -1,0 +1,42 @@
+[project]
+name = "agent-launcher"
+version = "0.1.0"
+description = "Standalone OpenCode agent launcher: model profiles, NVIDIA rate-limit proxy, conversation monitor, and a language-agnostic CLI + HTTP API."
+readme = "README.md"
+authors = [
+    { name = "Bhan1709", email = "bhans1709@gmail.com" }
+]
+requires-python = ">=3.14"
+dependencies = [
+    "fastapi>=0.163.0",
+    "httpx>=0.28.1",
+    "questionary>=2.1.1",
+    "rich>=15.0.0",
+    "tiktoken>=0.14.0",
+    "typer>=0.29.1",
+    "uvicorn>=0.54.0",
+]
+
+[project.scripts]
+agent = "agent.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.13.8,<0.14.0"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "agent"
+
+[tool.mypy]
+
+[tool.pytest.ini_options]
+addopts = "-ra"
+pythonpath = ["src"]
+testpaths = ["tests"]
+
+[dependency-groups]
+dev = [
+    "mypy>=2.4.1",
+    "pytest>=9.2.0",
+    "ruff>=0.17.5",
+]

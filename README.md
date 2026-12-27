@@ -1,0 +1,322 @@
+# agent-launcher
+
+A standalone **OpenCode agent launcher** usable from any project, in any
+language. It bundles:
+
+- **Model profiles** (`src/agent/config.json`) for **Ollama** local models and
+  **NVIDIA** hosted models (13 profiles, from 16k to 1M context).
+- A **rate-limiting reverse proxy** for NVIDIA's API (~36 RPM, safely below the
+  40 RPM quota), exposed on `http://127.0.0.1:8000/v1` in OpenAI-compatible
+  form — callable from any language by itself.
+- A **conversation-context monitor** that saves Markdown backups of OpenCode
+  sessions when they approach the model's context limit.
+- A **CLI** (`agent`) and a **local HTTP API** (`agent serve`) so other
+  projects — Java, TypeScript, Go, Python, anything — can drive it without
+  importing Python code.
+
+Extracted from the Ren'Py photoreal VN converter so it can be reused, e.g. from
+`D:\impact\affiliate-marketing-relay`.
+
+---
+
+## Install
+
+The only requirement is [uv](https://docs.astral.sh/uv/) (or pip/pipx). Install
+once, and every project on the machine gets the `agent` command:
+
+```bash
+# From a local checkout
+uv tool install D:\agent-launcher
+
+# Or directly from GitHub (after the repo is pushed)
+uv tool install git+https://github.com/Bhan1709/agent-launcher.git
+
+# Upgrade
+uv tool upgrade agent-launcher
+```
+
+Prefer not to install? Run it ephemerally:
+
+```bash
+uvx --from D:\agent-launcher agent list-profiles
+```
+
+For development (editable install + dev tools):
+
+```bash
+git clone <repo-url> && cd agent-launcher
+uv sync
+uv run agent list-profiles
+```
+
+Requirements: Python 3.14 (managed automatically by `mise` via `mise.toml` on
+this machine), Ollama for local profiles, and `NVIDIA_API_KEY` for NVIDIA
+profiles.
+
+---
+
+## CLI
+
+| Command | Description |
+|---|---|
+| `agent` | Interactive profile picker, then launches OpenCode |
+| `agent <profile>` | Launch OpenCode with a specific profile |
+| `agent list-profiles` | List profiles (key, provider, model, context limit) |
+| `agent stop-proxy` | Stop the running NVIDIA rate-limit proxy |
+| `agent serve` | Start the HTTP API (default `127.0.0.1:8100`) |
+| `agent serve --host 127.0.0.1 --port 9000` | Start the HTTP API on a custom address |
+
+All commands also work as `python -m agent <same-arguments>` (this is what the
+bundled `mise run agent` task uses).
+
+Launch flow for a profile:
+
+1. Loads the profile from `config.json`.
+2. For NVIDIA profiles: errors if `NVIDIA_API_KEY` is not set; starts/reuses
+   the local rate-limit proxy on `127.0.0.1:8000`.
+3. Writes the profile's model/provider settings into the **current project's**
+   `opencode.json` (existing keys are preserved).
+4. Starts the conversation monitor (Markdown backups under
+   `logs/conversations/` of the session's project).
+5. Launches `opencode` in the foreground.
+
+Example:
+
+```bash
+cd D:\impact\affiliate-marketing-relay
+agent nvidia-glm        # writes opencode.json here, then launches OpenCode
+```
+
+> OpenCode's TUI swallows the first `Ctrl+C` while starting; if it is
+> unresponsive, `Ctrl+Break` always reaches the launcher, which stops the
+> OpenCode process tree and restores the console.
+
+---
+
+## HTTP API
+
+```bash
+agent serve                     # http://127.0.0.1:8100
+```
+
+Interactive OpenAPI docs: <http://127.0.0.1:8100/docs>
+
+| Method | Path | Description |
+|---|---|---|
+| `GET` | `/health` | Service identity and version |
+| `GET` | `/profiles` | All model profiles |
+| `GET` | `/profiles/{key}` | One profile (404 if unknown) |
+| `GET` | `/proxy/status` | NVIDIA proxy running/health/port state |
+| `POST` | `/proxy/start` | Start or reuse the proxy (503 on failure) |
+| `POST` | `/proxy/stop` | Stop the proxy (status field carries the outcome) |
+| `POST` | `/project-config` | Write `opencode.json` into a project directory |
+| `POST` | `/launch` | Write config, ensure proxy, launch OpenCode, attach monitor |
+| `POST` | `/monitor/stop` | Stop the conversation monitor for a directory |
+
+Examples:
+
+```bash
+curl http://127.0.0.1:8100/health
+
+curl http://127.0.0.1:8100/profiles/nvidia-glm
+
+# Point OpenCode in another project at a model profile
+curl -X POST http://127.0.0.1:8100/project-config \
+  -H "Content-Type: application/json" \
+  -d '{"profile": "nvidia-glm", "directory": "D:/impact/affiliate-marketing-relay"}'
+
+# Launch an OpenCode window in that project
+curl -X POST http://127.0.0.1:8100/launch \
+  -H "Content-Type: application/json" \
+  -d '{"profile": "nvidia-glm", "directory": "D:/impact/affiliate-marketing-relay"}'
+
+# NVIDIA rate-limit proxy status
+curl http://127.0.0.1:8100/proxy/status
+```
+
+`POST /launch` opens OpenCode in a new console window (detached from the API
+process) and starts the conversation monitor; stop the monitor later with
+`POST /monitor/stop` and the same `directory`.
+
+The NVIDIA proxy itself is also directly usable as an OpenAI-compatible
+endpoint (once running): `POST http://127.0.0.1:8000/v1/chat/completions` with
+`Authorization: Bearer local-proxy`.
+
+### Security
+
+The API writes files and spawns processes. It binds to `127.0.0.1` by default
+and **must not be exposed beyond the local machine**. CORS is open (`*`) so
+browser-based dev servers (e.g. a Vite console) can call it; override with
+`AGENT_SERVER_ALLOWED_ORIGINS` (comma-separated list).
+
+Environment overrides for the bind address: `AGENT_SERVER_HOST`,
+`AGENT_SERVER_PORT`.
+
+---
+
+## Using it from other languages
+
+Two integration styles, pick per consumer:
+
+**1. HTTP (recommended for services)** — start `agent serve` once, then call it:
+
+Java (Spring Boot, as in `affiliate-marketing-relay/backend`):
+
+```java
+HttpClient http = HttpClient.newHttpClient();
+
+// List profiles
+HttpRequest listProfiles = HttpRequest.newBuilder(
+        URI.create("http://127.0.0.1:8100/profiles")).GET().build();
+HttpResponse<String> res = http.send(listProfiles, HttpResponse.BodyHandlers.ofString());
+
+// Write opencode.json into a project directory
+String body = """
+    {"profile": "nvidia-glm", "directory": "D:/impact/affiliate-marketing-relay"}
+    """;
+HttpRequest writeConfig = HttpRequest.newBuilder(
+        URI.create("http://127.0.0.1:8100/project-config"))
+    .header("Content-Type", "application/json")
+    .POST(HttpRequest.BodyPublishers.ofString(body)).build();
+```
+
+TypeScript (as in `affiliate-marketing-relay/console`):
+
+```ts
+const res = await fetch("http://127.0.0.1:8100/profiles");
+const { profiles } = await res.json();
+
+await fetch("http://127.0.0.1:8100/project-config", {
+  method: "POST",
+  headers: { "Content-Type": "application/json" },
+  body: JSON.stringify({ profile: "nvidia-glm", directory: "D:/impact/affiliate-marketing-relay" }),
+});
+```
+
+**2. CLI (subprocess)** — no server needed:
+
+Java: `new ProcessBuilder("agent", "list-profiles").inheritIO().start().waitFor();`
+TypeScript: `execFile("agent", ["list-profiles"], ...)`
+Python: `subprocess.run(["agent", "list-profiles"], check=True)`
+
+For anything interactive (a real OpenCode TUI session), use the CLI directly or
+`POST /launch`.
+
+---
+
+## Setup
+
+### 1. Ollama profiles
+
+1. Install Ollama: <https://ollama.com/download>
+2. Pull (or build) the model you want:
+
+   ```bash
+   ollama pull qwen3-vl-32k
+   # or build from a Modelfile:
+   ollama create qwen3-vl-32k -f Modelfiles/qwen3vl32
+   ```
+
+3. Verify: `ollama list`. The profile then uses `http://127.0.0.1:11434/v1`.
+
+### 2. NVIDIA profiles
+
+Set the API key (never commit it):
+
+```bash
+export NVIDIA_API_KEY=your_key_here          # bash
+setx NVIDIA_API_KEY "your_key_here"          # Windows (new shells)
+```
+
+The launcher starts the local proxy on `127.0.0.1:8000`, which forwards to
+`https://integrate.api.nvidia.com` while enforcing ~36 RPM.
+
+### 3. Bundled profiles
+
+| Profile | Provider | Model | Context |
+|---|---|---|---|
+| `qwen-3-vl-128k` | ollama | `qwen3-vl-128k` | 131,072 |
+| `qwen-3-vl-64k` | ollama | `qwen3-vl-64k` | 65,536 |
+| `qwen-3-vl-32k` | ollama | `qwen3-vl-32k` | 32,768 |
+| `qwen-3-vl-16k` | ollama | `qwen3-vl-16k` | 16,384 |
+| `nvidia-glm` | nvidia | `z-ai/glm-5.3-flash` | 1,048,576 |
+| `kimi-k3.1-pro` | nvidia | `moonshotai/kimi-k3.1-pro` | 1,048,576 |
+| `nvidia-nemotron-3.5-super-vl` | nvidia | `nvidia/nemotron-3.5-super-vl-120b-a12b` | 262,144 |
+| `nvidia-nemotron-3-nano-omni` | nvidia | `nvidia/nemotron-3-nano-omni-30b-a3b-reasoning` | 262,144 |
+| `deepseek-v4.1-flash` | nvidia | `deepseek-ai/deepseek-v4.1-flash` | 1,048,576 |
+| `mistral-large-4` | nvidia | `mistralai/mistral-large-4-1t-a52b` | 262,144 |
+| `nvidia-nemotron-3.5-lightning` | nvidia | `nvidia/nemotron-3.5-lightning-30b-a3b` | 1,048,576 |
+| `minimax-m3.1-flash` | nvidia | `minimaxai/minimax-m3.1-flash` | 262,144 |
+| `gpt-oss-20b` | nvidia | `openai/gpt-oss-20b` | 131,072 |
+| `gemma-4-31b-it` | nvidia | `google/gemma-4-31b-it` | 262,144 |
+
+### 4. Modelfiles
+
+`src/agent/Modelfiles/` defines how the Ollama models are built (a Modelfile is
+a Dockerfile for Ollama):
+
+| Modelfile | Base image | `num_ctx` |
+|---|---|---|
+| `qwen3vl128` | `huihui_ai/qwen3-vl-abliterated:8b` | 131,072 |
+| `qwen3vl64` | `huihui_ai/qwen3-vl-abliterated:8b` | 65,536 |
+| `qwen3vl32` | `huihui_ai/qwen3-vl-abliterated:8b` | 32,768 |
+| `qwen3vl16` | `huihui_ai/qwen3-vl-abliterated:8b` | 16,384 |
+
+Keep `PARAMETER num_ctx` in sync with the profile's `context_limit` in
+`config.json`.
+
+### 5. `opencode.json` integration
+
+The CLI/API writes the selected profile into the target project's
+`opencode.json` (schema: <https://opencode.ai/config.json>): `model` selector,
+provider `baseURL` (Ollama direct, or the local proxy for NVIDIA), and per-model
+`limit.context`/`limit.output` derived from the profile. Existing keys are
+preserved. After launching, plain `opencode` in that project uses the model.
+
+---
+
+## Troubleshooting
+
+| Symptom | Likely cause | Fix |
+|---|---|---|
+| `NVIDIA_API_KEY is not set` | Missing key for an NVIDIA profile | Set the env var, or use an Ollama profile. |
+| Proxy fails health check | Proxy crashed or port taken | `agent stop-proxy`, check `%TEMP%\opencode-nvidia-proxy.log`, retry. |
+| Ollama model not found | Model not pulled/built | `ollama pull <name>` or build from a Modelfile. |
+| `opencode.json` not updated | Invalid JSON in the existing file | The writer refuses files with comments; convert to plain JSON. |
+| Backup not saved | Context never reached the threshold | Backups trigger near `context_limit - 4096` tokens. |
+| Terminal left in raw mode after a crash | TUI died without restoring the console | `Ctrl+Break` stops the tree; or run `reset`. |
+
+---
+
+## Development
+
+```bash
+mise run test      # pytest
+mise run check     # pytest + ruff + mypy (required before any PR)
+uv run ruff check
+uv run mypy src/
+```
+
+Layout:
+
+```
+src/agent/
+├── cli.py              # `agent` command (launch / list-profiles / stop-proxy / serve)
+├── server.py           # FastAPI HTTP API (`agent serve`)
+├── proxy.py            # NVIDIA proxy lifecycle primitives (CLI + server share them)
+├── opencode_config.py  # opencode.json writer
+├── config.py           # profile loading/validation
+├── config.json         # model profiles
+├── constants.py        # ports, paths, timeouts
+├── monitor.py          # conversation-context backup monitor
+├── nvidia_proxy.py     # the rate-limiting reverse proxy itself
+└── ui.py               # console presentation helpers
+```
+
+---
+
+## License / attribution
+
+Internal tooling extracted from the Ren'Py photoreal VN converter
+(`src/agent`). Only decompile or convert games you own or have rights to
+modify; keep converted outputs local.
