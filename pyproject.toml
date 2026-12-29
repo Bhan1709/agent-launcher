@@ -1,6 +1,6 @@
 [project]
 name = "agent-launcher"
-version = "0.1.0"
+version = "0.2.0"
 description = "Standalone OpenCode agent launcher: model profiles, NVIDIA rate-limit proxy, conversation monitor, and a language-agnostic CLI + HTTP API."
 readme = "README.md"
 authors = [
