@@ -21,6 +21,7 @@ from typing import Any, Literal, cast
 import httpx
 
 from .constants import (
+    PROXY_CHILD_ENV,
     PROXY_HEALTH_PATH,
     PROXY_HOST,
     PROXY_LOG_FILENAME,
@@ -94,17 +95,30 @@ def _proxy_popen_kwargs() -> dict[str, Any]:
     return {"start_new_session": True}
 
 
+def _proxy_command_and_env() -> tuple[list[str], dict[str, str]]:
+    """Return the command and environment for spawning the proxy child."""
+    env = os.environ.copy()
+    if getattr(sys, "frozen", False):
+        # A PyInstaller executable cannot run ``-m agent.nvidia_proxy``; it
+        # re-runs itself and dispatches on the marker in its entry point.
+        env[PROXY_CHILD_ENV] = "1"
+        return [sys.executable], env
+    return [sys.executable, "-m", PROXY_MODULE], env
+
+
 def start_proxy() -> subprocess.Popen[bytes]:
     """Start a detached proxy process, logging its output to a temp file."""
+    command, env = _proxy_command_and_env()
     log_path = proxy_log_path()
     with log_path.open("ab") as log_file:
         return cast(
             subprocess.Popen[bytes],
             subprocess.Popen(
-                [sys.executable, "-m", PROXY_MODULE],
+                command,
                 stdin=subprocess.DEVNULL,
                 stdout=log_file,
                 stderr=subprocess.STDOUT,
+                env=env,
                 **_proxy_popen_kwargs(),
             ),
         )

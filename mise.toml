@@ -20,6 +20,10 @@ run = "python -m agent serve"
 description = "Stop the running NVIDIA rate-limit proxy"
 run = "python -m agent stop-proxy"
 
+[tasks.build-standalone]
+description = "Build a self-contained agent executable archive for this platform"
+run = "uv run --extra tts --with \"pyinstaller>=6.15\" python scripts/build_standalone.py"
+
 ############## QUALITY ##############
 
 [tasks.test]

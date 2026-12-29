@@ -28,6 +28,25 @@ Extracted from the Ren'Py photoreal VN converter so it can be reused, e.g. from
 
 ## Install
 
+### Standalone executable with mise (no Python required)
+
+Release tags publish self-contained `agent` executables for Windows x64,
+Linux x64/arm64, and macOS x64/arm64 (local Kokoro TTS included, no Python
+install required). Install the release for your platform with
+[mise](https://mise.jdx.dev/):
+
+```bash
+# Replace 0.3.0 with the release you want; mise picks the right OS/arch asset
+mise use -g github:Bhan1709/agent-launcher@0.3.0
+agent list-profiles
+```
+
+Update later with `mise up` (or change the pinned version). Mise's GitHub
+backend needs a release that includes the standalone archives; older releases
+such as `v0.2.0` predate them.
+
+### Python package via uv
+
 The only requirement is [uv](https://docs.astral.sh/uv/) (or pip/pipx). Install
 once, and every project on the machine gets the `agent` command:
 
@@ -88,18 +107,34 @@ pushed.
    ```
 
 3. The workflow runs lint, type checks, and tests, verifies the tag matches the
-   package version, builds the wheel and sdist, attaches them with
-   `SHA256SUMS`, and creates the GitHub Release with generated notes.
-4. Inspect the result with `gh release view v0.2.0` or `gh run watch`.
+   package version, builds the wheel and sdist, builds standalone `agent`
+   archives for Windows x64, Linux x64/arm64, and macOS x64/arm64, attaches
+   everything with `SHA256SUMS`, and creates the GitHub Release with generated
+   notes.
+4. Inspect the result with `gh release view v0.3.0` or `gh run watch`.
 
-Update a machine to a release tag with:
+Update a machine to a release tag with mise (standalone binary):
 
 ```bash
-uv tool install --force "agent-launcher[tts] @ git+https://github.com/Bhan1709/agent-launcher.git@v0.2.0"
+mise use -g github:Bhan1709/agent-launcher@0.3.0
+# or, later:
+mise up
 ```
 
-Local checkouts update with `git pull && uv sync --extra tts`; mise users can
-run repo tasks directly with `mise run agent ...` and `mise run serve`.
+or with `uv tool` (Python package):
+
+```bash
+uv tool install --force "agent-launcher[tts] @ git+https://github.com/Bhan1709/agent-launcher.git@v0.3.0"
+```
+
+Local checkouts update with `git pull && uv sync --extra tts`. To build a
+standalone archive locally:
+
+```bash
+uv run --extra tts --with "pyinstaller>=6.15" python scripts/build_standalone.py
+```
+
+`mise run agent ...` and `mise run serve` also work directly from a checkout.
 
 ---
 
