@@ -33,14 +33,16 @@ once, and every project on the machine gets the `agent` command:
 
 ```bash
 # From a local checkout
-uv tool install D:\agent-launcher
+uv tool install "D:\agent-launcher[tts]"
 
-# Or directly from GitHub (after the repo is pushed)
-uv tool install git+https://github.com/Bhan1709/agent-launcher.git
+# From a GitHub release tag (replace v0.2.0 with the release you want)
+uv tool install "agent-launcher[tts] @ git+https://github.com/Bhan1709/agent-launcher.git@v0.2.0"
 
-# Upgrade
-uv tool upgrade agent-launcher
+# Update to a release tag
+uv tool install --force "agent-launcher[tts] @ git+https://github.com/Bhan1709/agent-launcher.git@v0.2.0"
 ```
+
+Omit `[tts]` if you do not need the local Kokoro backend.
 
 Prefer not to install? Run it ephemerally:
 
@@ -68,6 +70,36 @@ The `speech-api` provider only needs the base install (HTTP).
 Requirements: Python 3.14 (managed automatically by `mise` via `mise.toml` on
 this machine), Ollama for local profiles, and `NVIDIA_API_KEY` for NVIDIA
 profiles. TTS works on Windows, Linux, and macOS; no Apple Silicon requirement.
+
+---
+
+## Releases
+
+Releases are automated by `.github/workflows/release.yml` when a `v*` tag is
+pushed.
+
+1. Bump `version` in both `pyproject.toml` and `src/agent/__init__.py` (they
+   must match) and merge that change to `main`.
+2. From `main`, tag and push:
+
+   ```bash
+   git tag -a v0.2.0 -m "v0.2.0"
+   git push origin v0.2.0
+   ```
+
+3. The workflow runs lint, type checks, and tests, verifies the tag matches the
+   package version, builds the wheel and sdist, attaches them with
+   `SHA256SUMS`, and creates the GitHub Release with generated notes.
+4. Inspect the result with `gh release view v0.2.0` or `gh run watch`.
+
+Update a machine to a release tag with:
+
+```bash
+uv tool install --force "agent-launcher[tts] @ git+https://github.com/Bhan1709/agent-launcher.git@v0.2.0"
+```
+
+Local checkouts update with `git pull && uv sync --extra tts`; mise users can
+run repo tasks directly with `mise run agent ...` and `mise run serve`.
 
 ---
 
