@@ -100,3 +100,43 @@ def test_ensure_proxy_running_terminates_failed_start(monkeypatch: Any) -> None:
 
     assert proxy.ensure_proxy_running() is False
     assert fake.terminated is True
+
+
+def _patch_popen(monkeypatch: Any) -> list[tuple[list[str], dict[str, Any]]]:
+    calls: list[tuple[list[str], dict[str, Any]]] = []
+
+    class FakePopen:
+        def __class_getitem__(cls, _item: Any) -> type[FakePopen]:
+            return cls
+
+        def __init__(self, command: list[str], **kwargs: Any) -> None:
+            calls.append((command, kwargs))
+
+    monkeypatch.setattr(proxy.subprocess, "Popen", FakePopen)
+    return calls
+
+
+def test_start_proxy_spawns_module_in_source(monkeypatch: Any, tmp_path: Any) -> None:
+    monkeypatch.delattr(proxy.sys, "frozen", raising=False)
+    calls = _patch_popen(monkeypatch)
+    monkeypatch.setattr(proxy, "proxy_log_path", lambda: tmp_path / "proxy.log")
+
+    proxy.start_proxy()
+
+    command, kwargs = calls[0]
+    assert command == [proxy.sys.executable, "-m", proxy.PROXY_MODULE]
+    assert proxy.PROXY_CHILD_ENV not in kwargs["env"]
+
+
+def test_start_proxy_respawns_frozen_executable(
+    monkeypatch: Any, tmp_path: Any
+) -> None:
+    monkeypatch.setattr(proxy.sys, "frozen", True, raising=False)
+    calls = _patch_popen(monkeypatch)
+    monkeypatch.setattr(proxy, "proxy_log_path", lambda: tmp_path / "proxy.log")
+
+    proxy.start_proxy()
+
+    command, kwargs = calls[0]
+    assert command == [proxy.sys.executable]
+    assert kwargs["env"][proxy.PROXY_CHILD_ENV] == "1"

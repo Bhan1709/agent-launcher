@@ -7,6 +7,9 @@ from typing import Final
 PROXY_HOST: Final = "127.0.0.1"
 PROXY_PORT: Final = 8000
 PROXY_MODULE: Final = f"{__package__}.nvidia_proxy"
+# Set on the child process when a frozen standalone executable re-spawns
+# itself to run the NVIDIA proxy instead of `python -m agent.nvidia_proxy`.
+PROXY_CHILD_ENV: Final = "AGENT_LAUNCHER_PROXY_CHILD"
 PROXY_START_TIMEOUT_SECONDS: Final = 10.0
 PROXY_POLL_INTERVAL_SECONDS: Final = 0.2
 PROXY_HEALTH_PATH: Final = "/_nvidia_proxy/health"
