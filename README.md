@@ -31,8 +31,8 @@ Extracted from the Ren'Py photoreal VN converter so it can be reused, e.g. from
 ### Standalone executable with mise (no Python required)
 
 Release tags publish self-contained `agent` executables for Windows x64,
-Linux x64/arm64, and macOS x64/arm64 (local Kokoro TTS included, no Python
-install required). Install the release for your platform with
+Linux x64/arm64, and macOS arm64 (local Kokoro TTS included, no Python install
+required). Install the release for your platform with
 [mise](https://mise.jdx.dev/):
 
 ```bash
@@ -88,7 +88,10 @@ The `speech-api` provider only needs the base install (HTTP).
 
 Requirements: Python 3.14 (managed automatically by `mise` via `mise.toml` on
 this machine), Ollama for local profiles, and `NVIDIA_API_KEY` for NVIDIA
-profiles. TTS works on Windows, Linux, and macOS; no Apple Silicon requirement.
+profiles. TTS works on Windows, Linux, and macOS. Local Kokoro on macOS with
+Python 3.14 requires Apple Silicon because `onnxruntime` does not publish
+macOS x86_64 wheels for Python 3.14; Intel Macs can use the `speech-api`
+provider.
 
 ---
 
@@ -108,7 +111,7 @@ pushed.
 
 3. The workflow runs lint, type checks, and tests, verifies the tag matches the
    package version, builds the wheel and sdist, builds standalone `agent`
-   archives for Windows x64, Linux x64/arm64, and macOS x64/arm64, attaches
+   archives for Windows x64, Linux x64/arm64, and macOS arm64, attaches
    everything with `SHA256SUMS`, and creates the GitHub Release with generated
    notes.
 4. Inspect the result with `gh release view v0.3.0` or `gh run watch`.
