@@ -7,6 +7,7 @@ import pytest
 from agent.config import ConfigError, Profile, load_profile, load_profiles
 
 EXPECTED_KEYS = {
+    "gemma-4-12b-uncensored-64k",
     "qwen-3-vl-128k",
     "qwen-3-vl-64k",
     "qwen-3-vl-32k",

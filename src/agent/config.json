@@ -4,6 +4,11 @@
         "model_name": "deepseek-ai/deepseek-v4.1-flash",
         "context_limit": 1048576
     },
+    "gemma-4-12b-uncensored-64k": {
+        "provider": "ollama",
+        "model_name": "gemma-4-12b-uncensored-64k",
+        "context_limit": 65536
+    },
     "gemma-4-31b-it": {
         "provider": "nvidia",
         "model_name": "google/gemma-4-31b-it",

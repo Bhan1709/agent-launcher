@@ -235,6 +235,7 @@ The launcher starts the local proxy on `127.0.0.1:8000`, which forwards to
 
 | Profile | Provider | Model | Context |
 |---|---|---|---|
+| `gemma-4-12b-uncensored-64k` | ollama | `gemma-4-12b-uncensored-64k` | 65,536 |
 | `qwen-3-vl-128k` | ollama | `qwen3-vl-128k` | 131,072 |
 | `qwen-3-vl-64k` | ollama | `qwen3-vl-64k` | 65,536 |
 | `qwen-3-vl-32k` | ollama | `qwen3-vl-32k` | 32,768 |
@@ -257,6 +258,7 @@ a Dockerfile for Ollama):
 
 | Modelfile | Base image | `num_ctx` |
 |---|---|---|
+| `gemma4-12b-64k` | `hf.co/TrevorJS/gemma-4-12B-it-uncensored-GGUF:gemma-4-12B-it-uncensored-Q4_K_M.gguf` | 65,536 |
 | `qwen3vl128` | `huihui_ai/qwen3-vl-abliterated:8b` | 131,072 |
 | `qwen3vl64` | `huihui_ai/qwen3-vl-abliterated:8b` | 65,536 |
 | `qwen3vl32` | `huihui_ai/qwen3-vl-abliterated:8b` | 32,768 |
