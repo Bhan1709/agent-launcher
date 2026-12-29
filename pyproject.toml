@@ -20,6 +20,12 @@ dependencies = [
 [project.scripts]
 agent = "agent.cli:main"
 
+[project.optional-dependencies]
+tts = [
+    "kokoro-onnx>=0.7.0",
+    "soundfile>=0.14.0",
+]
+
 [build-system]
 requires = ["uv_build>=0.13.8,<0.14.0"]
 build-backend = "uv_build"

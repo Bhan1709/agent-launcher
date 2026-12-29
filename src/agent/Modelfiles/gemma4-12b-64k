@@ -1,0 +1,3 @@
+FROM hf.co/TrevorJS/gemma-4-12B-it-uncensored-GGUF:gemma-4-12B-it-uncensored-Q4_K_M.gguf
+
+PARAMETER num_ctx 65536

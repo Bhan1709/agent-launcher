@@ -4,7 +4,14 @@ A standalone **OpenCode agent launcher** usable from any project, in any
 language. It bundles:
 
 - **Model profiles** (`src/agent/config.json`) for **Ollama** local models and
-  **NVIDIA** hosted models (13 profiles, from 16k to 1M context).
+  **NVIDIA** hosted models (15 chat profiles, from 16k to 1M context), plus
+  **TTS profiles** for text-to-speech (local Kokoro or any OpenAI-compatible
+  speech server).
+- **OS- and language-neutral text-to-speech**: turn a transcript or any Unicode
+  text into speech with `agent speak` or `POST /speak`. Local Kokoro model files
+  are downloaded automatically per OS on first use (never stored in this repo);
+  any OpenAI-compatible `/v1/audio/speech` server (Kokoro-FastAPI, kokoroTTS,
+  Qwen3-TTS wrappers, Ollama phonon, hosted APIs) works too.
 - A **rate-limiting reverse proxy** for NVIDIA's API (~36 RPM, safely below the
   40 RPM quota), exposed on `http://127.0.0.1:8000/v1` in OpenAI-compatible
   form — callable from any language by itself.
@@ -49,9 +56,18 @@ uv sync
 uv run agent list-profiles
 ```
 
+Local (in-process) Kokoro TTS needs the optional `tts` extra:
+
+```bash
+uv sync --extra tts                 # dev checkout
+uv tool install "D:\agent-launcher[tts]"   # or: uv tool install . --extra tts
+```
+
+The `speech-api` provider only needs the base install (HTTP).
+
 Requirements: Python 3.14 (managed automatically by `mise` via `mise.toml` on
 this machine), Ollama for local profiles, and `NVIDIA_API_KEY` for NVIDIA
-profiles.
+profiles. TTS works on Windows, Linux, and macOS; no Apple Silicon requirement.
 
 ---
 
@@ -61,7 +77,10 @@ profiles.
 |---|---|
 | `agent` | Interactive profile picker, then launches OpenCode |
 | `agent <profile>` | Launch OpenCode with a specific profile |
-| `agent list-profiles` | List profiles (key, provider, model, context limit) |
+| `agent list-profiles` | List profiles (chat and TTS: key, kind, provider, model, context limit/voice) |
+| `agent speak --tts <profile> --text "..." --out speech.wav` | Synthesize text to a WAV using a TTS profile |
+| `agent speak --tts <profile> --in transcript.txt --out speech.wav` | Synthesize a UTF-8 transcript file (or pipe on stdin) |
+| `agent speak --tts <profile> --in transcript.txt --out speech.wav --voice jf_alpha --speed 1.1 --lang ja` | Override voice/speed/language per call (any language) |
 | `agent stop-proxy` | Stop the running NVIDIA rate-limit proxy |
 | `agent serve` | Start the HTTP API (default `127.0.0.1:8100`) |
 | `agent serve --host 127.0.0.1 --port 9000` | Start the HTTP API on a custom address |
@@ -91,6 +110,17 @@ agent nvidia-glm        # writes opencode.json here, then launches OpenCode
 > unresponsive, `Ctrl+Break` always reaches the launcher, which stops the
 > OpenCode process tree and restores the console.
 
+To speak a chat transcript (for example text written by a chat model), save it
+as a UTF-8 file and call `agent speak`. TTS profiles are never used to launch
+OpenCode; chat profiles are rejected by `agent speak`:
+
+```bash
+agent speak --tts kokoro --in transcript.txt --out speech.wav
+agent speak --tts kokoro --text "Bonjour le monde !" --voice ff_siwis --out speech.wav
+agent speak --tts kokoro --text "こんにちは世界。" --voice jf_alpha --out ja.wav
+agent speak --tts kokoro --text "Hello" --voice bf_emma --lang en-gb --out gb.wav
+```
+
 ---
 
 ## HTTP API
@@ -112,6 +142,7 @@ Interactive OpenAPI docs: <http://127.0.0.1:8100/docs>
 | `POST` | `/project-config` | Write `opencode.json` into a project directory |
 | `POST` | `/launch` | Write config, ensure proxy, launch OpenCode, attach monitor |
 | `POST` | `/monitor/stop` | Stop the conversation monitor for a directory |
+| `POST` | `/speak` | Synthesize text or a transcript file to WAV with a TTS profile |
 
 Examples:
 
@@ -132,7 +163,23 @@ curl -X POST http://127.0.0.1:8100/launch \
 
 # NVIDIA rate-limit proxy status
 curl http://127.0.0.1:8100/proxy/status
+
+# Text-to-speech from an inline string
+curl -X POST http://127.0.0.1:8100/speak \
+  -H "Content-Type: application/json" \
+  -d '{"profile": "kokoro", "text": "Hello world.", "output_path": "speech.wav"}'
+
+# Text-to-speech from a transcript file (UTF-8, any language)
+curl -X POST http://127.0.0.1:8100/speak \
+  -H "Content-Type: application/json" \
+  -d '{"profile": "kokoro", "input_path": "transcript.txt", "output_path": "speech.wav", "voice": "ff_siwis", "speed": 1.1}'
 ```
+
+`POST /speak` requires `profile` and `output_path` plus exactly one of `text`
+or `input_path`; optional `voice`, `speed`, and `lang` override the profile
+defaults.
+Chat profiles passed to `/speak` return `400`, and TTS profiles passed to
+`/launch` or `/project-config` return `400`.
 
 `POST /launch` opens OpenCode in a new console window (detached from the API
 process) and starts the conversation monitor; stop the monitor later with
@@ -235,6 +282,7 @@ The launcher starts the local proxy on `127.0.0.1:8000`, which forwards to
 
 | Profile | Provider | Model | Context |
 |---|---|---|---|
+| `gemma-4-12b-uncensored-64k` | ollama | `gemma-4-12b-uncensored-64k` | 65,536 |
 | `qwen-3-vl-128k` | ollama | `qwen3-vl-128k` | 131,072 |
 | `qwen-3-vl-64k` | ollama | `qwen3-vl-64k` | 65,536 |
 | `qwen-3-vl-32k` | ollama | `qwen3-vl-32k` | 32,768 |
@@ -249,14 +297,85 @@ The launcher starts the local proxy on `127.0.0.1:8000`, which forwards to
 | `minimax-m3.1-flash` | nvidia | `minimaxai/minimax-m3.1-flash` | 262,144 |
 | `gpt-oss-20b` | nvidia | `openai/gpt-oss-20b` | 131,072 |
 | `gemma-4-31b-it` | nvidia | `google/gemma-4-31b-it` | 262,144 |
+| `kokoro` | kokoro (TTS) | `kokoro-v1.0` | voice `af_heart` (`en-us` inferred) |
+| `phonon` | speech-api (TTS) | `phonon` | `http://127.0.0.1:11434/v1`, voice `default` |
 
-### 4. Modelfiles
+### 4. Text-to-speech (TTS) profiles
+
+TTS profiles use `"kind": "tts"` in `config.json` and are selected with
+`--tts` / `profile`. They work on Windows, Linux, and macOS and accept any
+Unicode text; the voice/language is configurable per profile or per call.
+
+**`kokoro` provider (local, in-process, optional `tts` extra):**
+
+```json
+"kokoro": {
+    "kind": "tts",
+    "provider": "kokoro",
+    "model_name": "kokoro-v1.0",
+    "voice": "af_heart",
+    "speed": 1.0
+}
+```
+
+`lang` is optional: when omitted it is inferred from the voice prefix, so
+overriding `--voice jf_alpha` automatically uses Japanese.
+
+On first use the launcher downloads `kokoro-v1.0.onnx` and `voices-v1.0.bin`
+automatically into the per-user OS cache directory (never into the repository):
+
+| OS | Default cache directory |
+|---|---|
+| Windows | `%LOCALAPPDATA%\agent-launcher\kokoro` |
+| macOS | `~/Library/Caches/agent-launcher/kokoro` |
+| Linux/other | `$XDG_CACHE_HOME/agent-launcher/kokoro` (or `~/.cache/agent-launcher/kokoro`) |
+
+Override individual file locations with profile fields `model_path` /
+`voices_path`, or environment variables `KOKORO_MODEL_PATH` /
+`KOKORO_VOICES_PATH` (explicit paths must exist and are not auto-downloaded).
+
+Kokoro voices are language-tagged by the first letter of the voice name:
+`a` American English, `b` British English, `e` Spanish, `f` French, `h` Hindi,
+`i` Italian, `j` Japanese, `p` Brazilian Portuguese, `z` Chinese. `lang` accepts
+a BCP-47-ish tag (`en-us`, `en-gb`, `fr`, `pt-br`, `ja`, ...) or single-letter
+code; if omitted it is inferred from the voice prefix. Unknown `lang` values
+are passed through so newer Kokoro languages work without code changes.
+
+**`speech-api` provider (any OpenAI-compatible `/v1/audio/speech` server):**
+
+```json
+"qwen3-tts": {
+    "kind": "tts",
+    "provider": "speech-api",
+    "base_url": "http://127.0.0.1:8001/v1",
+    "model_name": "qwen3-tts",
+    "voice": "alloy",
+    "speed": 1.0
+}
+```
+
+`speed` and `voice` are optional profile defaults and can be overridden per
+call. `lang` is only used by the local `kokoro` provider; for `speech-api` the
+voice/model names on the server select the language.
+
+Works with Kokoro-FastAPI (`http://localhost:8880/v1`), hangry-labs kokoroTTS
+(`http://localhost:7860/v1`), Ollama `/v1/audio/speech` (`phonon`, bundled as
+the `phonon` profile), Qwen3-TTS wrappers, OpenAI, or any hosted endpoint.
+Requests use `model`, `input`, `voice`, optional `speed`, and
+`response_format: "wav"`. Long text is chunked at sentence boundaries (4000
+characters, below Ollama phonon's 4096 limit) and the WAV chunks are
+concatenated. Set `api_key_env` to the name of an environment variable holding
+a bearer token when the server requires authentication — never put a key in
+`config.json`.
+
+### 5. Modelfiles
 
 `src/agent/Modelfiles/` defines how the Ollama models are built (a Modelfile is
 a Dockerfile for Ollama):
 
 | Modelfile | Base image | `num_ctx` |
 |---|---|---|
+| `gemma4-12b-64k` | `hf.co/TrevorJS/gemma-4-12B-it-uncensored-GGUF:gemma-4-12B-it-uncensored-Q4_K_M.gguf` | 65,536 |
 | `qwen3vl128` | `huihui_ai/qwen3-vl-abliterated:8b` | 131,072 |
 | `qwen3vl64` | `huihui_ai/qwen3-vl-abliterated:8b` | 65,536 |
 | `qwen3vl32` | `huihui_ai/qwen3-vl-abliterated:8b` | 32,768 |
@@ -265,7 +384,7 @@ a Dockerfile for Ollama):
 Keep `PARAMETER num_ctx` in sync with the profile's `context_limit` in
 `config.json`.
 
-### 5. `opencode.json` integration
+### 6. `opencode.json` integration
 
 The CLI/API writes the selected profile into the target project's
 `opencode.json` (schema: <https://opencode.ai/config.json>): `model` selector,
@@ -285,6 +404,10 @@ preserved. After launching, plain `opencode` in that project uses the model.
 | `opencode.json` not updated | Invalid JSON in the existing file | The writer refuses files with comments; convert to plain JSON. |
 | Backup not saved | Context never reached the threshold | Backups trigger near `context_limit - 4096` tokens. |
 | Terminal left in raw mode after a crash | TUI died without restoring the console | `Ctrl+Break` stops the tree; or run `reset`. |
+| `optional 'tts' extra` error | Local Kokoro backend deps not installed | `uv sync --extra tts` (or use a `speech-api` profile). |
+| Kokoro download fails | No internet or proxy blocking GitHub releases | Retry, or download the model files manually and set `model_path`/`voices_path` or `KOKORO_MODEL_PATH`/`KOKORO_VOICES_PATH`. |
+| Speech API connection error | `speech-api` server not running at `base_url` | Start Kokoro-FastAPI/kokoroTTS/Ollama, or check `base_url` in the profile. |
+| TTS profile rejected by `agent <profile>` | TTS profiles do not launch OpenCode | Use `agent speak --tts <profile> ...` instead. |
 
 ---
 
@@ -301,8 +424,9 @@ Layout:
 
 ```
 src/agent/
-├── cli.py              # `agent` command (launch / list-profiles / stop-proxy / serve)
+├── cli.py              # `agent` command (launch / speak / list-profiles / stop-proxy / serve)
 ├── server.py           # FastAPI HTTP API (`agent serve`)
+├── tts.py              # OS/language-neutral TTS backends (kokoro, speech-api)
 ├── proxy.py            # NVIDIA proxy lifecycle primitives (CLI + server share them)
 ├── opencode_config.py  # opencode.json writer
 ├── config.py           # profile loading/validation

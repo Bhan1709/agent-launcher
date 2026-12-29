@@ -20,3 +20,20 @@ SERVER_DEFAULT_HOST: Final = "127.0.0.1"
 SERVER_DEFAULT_PORT: Final = 8100
 SERVER_HOST_ENV: Final = "AGENT_SERVER_HOST"
 SERVER_PORT_ENV: Final = "AGENT_SERVER_PORT"
+
+# Text-to-speech (``agent speak`` / ``POST /speak``).
+# Local Kokoro model files (downloaded once) live in a per-user cache directory
+# unless overridden by profile fields or the environment variables below.
+KOKORO_MODEL_FILENAME: Final = "kokoro-v1.0.onnx"
+KOKORO_VOICES_FILENAME: Final = "voices-v1.0.bin"
+KOKORO_MODEL_PATH_ENV: Final = "KOKORO_MODEL_PATH"
+KOKORO_VOICES_PATH_ENV: Final = "KOKORO_VOICES_PATH"
+KOKORO_DOWNLOAD_URLS: Final = (
+    "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.1/kokoro-v1.0.onnx",
+    "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.1/voices-v1.0.bin",
+)
+# Maximum characters sent per ``/v1/audio/speech`` request. Kept below the
+# strictest known limit (Ollama speech: 4096 characters) so long transcripts
+# work with every OpenAI-compatible speech server; chunks are concatenated.
+SPEECH_API_CHUNK_CHARS: Final = 4000
+SPEECH_API_TIMEOUT_SECONDS: Final = 300.0

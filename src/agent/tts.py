@@ -1,0 +1,493 @@
+"""OS- and language-neutral text-to-speech backends.
+
+Two providers are supported, both cross-platform and not tied to any language:
+
+- ``kokoro``: local, in-process Kokoro TTS via ``kokoro-onnx`` (onnxruntime on
+  CPU; works on Windows, Linux, and macOS). Requires the optional ``tts``
+  extra plus the Kokoro model files (downloaded once).
+- ``speech-api``: any OpenAI-compatible ``POST /v1/audio/speech`` server (for
+  example Kokoro-FastAPI, hangry-labs kokoroTTS, Ollama's ``phonon`` speech
+  model, or a hosted endpoint). Only needs an HTTP client.
+
+Long text is split into sentence-ish chunks and WAV chunks are concatenated so
+transcripts of any length work with every speech server.
+"""
+
+from __future__ import annotations
+
+import importlib
+import logging
+import os
+import re
+import sys
+import wave
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Final
+
+import httpx
+
+from .config import Profile
+from .constants import (
+    KOKORO_DOWNLOAD_URLS,
+    KOKORO_MODEL_FILENAME,
+    KOKORO_MODEL_PATH_ENV,
+    KOKORO_VOICES_FILENAME,
+    KOKORO_VOICES_PATH_ENV,
+    SPEECH_API_CHUNK_CHARS,
+    SPEECH_API_TIMEOUT_SECONDS,
+)
+
+logger = logging.getLogger(__name__)
+
+# Kokoro v1.0 voice prefixes -> language tag (first letter of the voice name).
+_KOKORO_LANG_BY_VOICE_PREFIX: Final[dict[str, str]] = {
+    "a": "en-us",
+    "b": "en-gb",
+    "e": "es",
+    "f": "fr-fr",
+    "h": "hi",
+    "i": "it",
+    "j": "ja",
+    "p": "pt-br",
+    "z": "zh",
+}
+# Accepted language aliases (BCP-47-ish tags and Kokoro's single-letter codes).
+# Unknown tags are passed through unchanged so newer Kokoro languages work.
+_KOKORO_LANG_ALIASES: Final[dict[str, str]] = {
+    "a": "en-us",
+    "en": "en-us",
+    "en-us": "en-us",
+    "b": "en-gb",
+    "en-gb": "en-gb",
+    "e": "es",
+    "es": "es",
+    "f": "fr-fr",
+    "fr": "fr-fr",
+    "fr-fr": "fr-fr",
+    "h": "hi",
+    "hi": "hi",
+    "i": "it",
+    "it": "it",
+    "j": "ja",
+    "ja": "ja",
+    "p": "pt-br",
+    "pt": "pt-br",
+    "pt-br": "pt-br",
+    "z": "zh",
+    "zh": "zh",
+    "zh-cn": "zh",
+}
+
+# Sentence-ish boundary characters across scripts (Latin, CJK, ellipsis...).
+_SENTENCE_SPLIT_RE: Final = re.compile(r"(?<=[.!?。！？…；;\n])")
+
+
+class TTSError(RuntimeError):
+    """Raised when speech synthesis cannot be completed."""
+
+
+# --------------------------------------------------------------------------- #
+# Text chunking (language-neutral, shared by HTTP providers)                  #
+# --------------------------------------------------------------------------- #
+
+
+def split_text(text: str, max_chars: int) -> list[str]:
+    """Split ``text`` into chunks of at most ``max_chars`` characters.
+
+    Splits on newlines and common sentence terminators (including CJK
+    punctuation) where possible, falling back to hard character splits for
+    unbroken text. Concatenating the returned chunks reproduces ``text``.
+    """
+    if max_chars <= 0:
+        raise ValueError("max_chars must be positive")
+    if len(text) <= max_chars:
+        return [text]
+
+    pieces = [piece for piece in _SENTENCE_SPLIT_RE.split(text) if piece]
+    chunks: list[str] = []
+    current = ""
+    for piece in pieces:
+        while len(piece) > max_chars:
+            if current:
+                chunks.append(current)
+                current = ""
+            chunks.append(piece[:max_chars])
+            piece = piece[max_chars:]
+        if len(current) + len(piece) > max_chars:
+            chunks.append(current)
+            current = piece
+        else:
+            current += piece
+    if current:
+        chunks.append(current)
+    return chunks or [text]
+
+
+# --------------------------------------------------------------------------- #
+# Kokoro voice/language resolution                                            #
+# --------------------------------------------------------------------------- #
+
+
+def resolve_kokoro_lang(lang: str | None, voice: str | None) -> str:
+    """Resolve a Kokoro language tag from an explicit ``lang`` or voice name.
+
+    ``lang`` may be a BCP-47 style tag (``en-gb``, ``fr``, ``pt-br``, ...) or a
+    Kokoro single-letter code (``a``, ``b``, ...). Unknown tags are passed
+    through so newer Kokoro languages work without code changes. When ``lang``
+    is omitted the language is inferred from the Kokoro voice prefix.
+    """
+    if lang is not None and lang.strip():
+        normalized = lang.strip().lower().replace("_", "-")
+        if normalized in _KOKORO_LANG_ALIASES:
+            return _KOKORO_LANG_ALIASES[normalized]
+        base = normalized.split("-", 1)[0]
+        if base in _KOKORO_LANG_ALIASES:
+            return _KOKORO_LANG_ALIASES[base]
+        return normalized
+
+    if voice is not None and voice.strip():
+        prefix = voice.strip().lower()[:1]
+        if prefix in _KOKORO_LANG_BY_VOICE_PREFIX:
+            return _KOKORO_LANG_BY_VOICE_PREFIX[prefix]
+
+    if voice is not None and voice.strip():
+        raise TTSError(
+            f"Could not infer the language for voice {voice!r}; "
+            "set 'lang' in the TTS profile (for example 'en-us', 'fr', 'ja')."
+        )
+    raise TTSError("Kokoro TTS requires a 'voice' and/or a 'lang' setting.")
+
+
+# --------------------------------------------------------------------------- #
+# WAV helpers                                                                 #
+# --------------------------------------------------------------------------- #
+
+
+@dataclass(frozen=True, slots=True)
+class _WavInfo:
+    channels: int
+    sample_width: int
+    frame_rate: int
+
+
+def _parse_wav(data: bytes) -> tuple[_WavInfo, bytes]:
+    """Parse RIFF/WAVE bytes, tolerating streamed headers with unknown length."""
+    if len(data) < 12 or data[:4] != b"RIFF" or data[8:12] != b"WAVE":
+        raise TTSError("Speech server did not return WAV audio.")
+
+    info: _WavInfo | None = None
+    pcm: bytes | None = None
+    pos = 12
+    while pos + 8 <= len(data):
+        chunk_id = data[pos : pos + 4]
+        chunk_size = int.from_bytes(data[pos + 4 : pos + 8], "little")
+        start = pos + 8
+        end = start + chunk_size
+        if chunk_id == b"fmt " and chunk_size >= 16:
+            format_tag = int.from_bytes(data[start : start + 2], "little")
+            channels = int.from_bytes(data[start + 2 : start + 4], "little")
+            frame_rate = int.from_bytes(data[start + 4 : start + 8], "little")
+            bits = int.from_bytes(data[start + 14 : start + 16], "little")
+            if format_tag == 0xFFFE and chunk_size >= 40:
+                # WAVE_FORMAT_EXTENSIBLE: check the PCM sub-format GUID.
+                format_tag = int.from_bytes(data[start + 24 : start + 26], "little")
+            if format_tag != 1:
+                raise TTSError(
+                    f"Unsupported WAV encoding (format tag {format_tag}); expected PCM."
+                )
+            if channels <= 0 or frame_rate <= 0 or bits <= 0 or bits % 8 != 0:
+                raise TTSError("Speech server returned an invalid WAV header.")
+            info = _WavInfo(channels, bits // 8, frame_rate)
+        elif chunk_id == b"data":
+            # Streamed WAVs (notably Ollama) may declare an unknown length.
+            if chunk_size in (0, 0xFFFFFFFF) or chunk_size > len(data) - start:
+                pcm = data[start:]
+            else:
+                pcm = data[start:end]
+            break
+        if chunk_size <= 0 or chunk_size == 0xFFFFFFFF or end <= pos:
+            break
+        pos = end + (chunk_size & 1)  # RIFF chunks are word-aligned.
+
+    if info is None or pcm is None:
+        raise TTSError("Speech server returned incomplete WAV audio.")
+    return info, pcm
+
+
+def _write_wav(path: Path, info: _WavInfo, pcm: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with wave.open(str(path), "wb") as wav_file:
+        wav_file.setnchannels(info.channels)
+        wav_file.setsampwidth(info.sample_width)
+        wav_file.setframerate(info.frame_rate)
+        wav_file.writeframes(pcm)
+
+
+# --------------------------------------------------------------------------- #
+# speech-api provider (OpenAI-compatible /v1/audio/speech)                     #
+# --------------------------------------------------------------------------- #
+
+
+def _post_speech(url: str, payload: dict[str, Any], headers: dict[str, str]) -> bytes:
+    """POST one speech request and return the response body."""
+    try:
+        response = httpx.post(
+            url,
+            json=payload,
+            headers=headers,
+            timeout=SPEECH_API_TIMEOUT_SECONDS,
+        )
+        response.raise_for_status()
+    except httpx.HTTPStatusError as exc:
+        detail = exc.response.text.strip()[:500]
+        suffix = f": {detail}" if detail else ""
+        raise TTSError(
+            f"Speech API at {url} returned HTTP {exc.response.status_code}{suffix}"
+        ) from exc
+    except httpx.HTTPError as exc:
+        raise TTSError(f"Could not reach speech API at {url}: {exc}") from exc
+    return response.content
+
+
+def _synthesize_speech_api(
+    profile: Profile,
+    text: str,
+    output: Path,
+    voice: str | None,
+    speed: float,
+) -> Path:
+    assert profile.base_url is not None  # validated in config.py
+    url = profile.base_url.rstrip("/") + "/audio/speech"
+    headers: dict[str, str] = {"Content-Type": "application/json"}
+    if profile.api_key_env is not None:
+        token = os.environ.get(profile.api_key_env)
+        if not token:
+            raise TTSError(
+                f"Environment variable {profile.api_key_env!r} (api_key_env) is not set."
+            )
+        headers["Authorization"] = f"Bearer {token}"
+
+    wav_info: _WavInfo | None = None
+    pcm_parts: list[bytes] = []
+    for chunk in split_text(text, SPEECH_API_CHUNK_CHARS):
+        if not chunk.strip():
+            continue
+        payload: dict[str, Any] = {
+            "model": profile.model_name,
+            "input": chunk,
+            "response_format": "wav",
+        }
+        if voice:
+            payload["voice"] = voice
+        if speed != 1.0:
+            payload["speed"] = speed
+        chunk_info, chunk_pcm = _parse_wav(_post_speech(url, payload, headers))
+        if wav_info is None:
+            wav_info = chunk_info
+        elif chunk_info != wav_info:
+            raise TTSError(
+                "Speech server returned WAV chunks with mismatched audio parameters."
+            )
+        pcm_parts.append(chunk_pcm)
+
+    if wav_info is None:
+        raise TTSError("Text to speak is empty.")
+    _write_wav(output, wav_info, b"".join(pcm_parts))
+    return output
+
+
+# --------------------------------------------------------------------------- #
+# kokoro provider (local, in-process via kokoro-onnx)                          #
+# --------------------------------------------------------------------------- #
+
+
+def _import_kokoro_onnx() -> Any:
+    try:
+        return importlib.import_module("kokoro_onnx")
+    except ImportError as exc:  # pragma: no cover - depends on optional extra
+        raise TTSError(
+            "The local Kokoro backend needs the optional 'tts' extra. Install it "
+            "with `uv sync --extra tts` (or `pip install kokoro-onnx soundfile`), "
+            "or use a 'speech-api' profile instead."
+        ) from exc
+
+
+def _import_soundfile() -> Any:
+    try:
+        return importlib.import_module("soundfile")
+    except ImportError as exc:  # pragma: no cover - depends on optional extra
+        raise TTSError(
+            "The local Kokoro backend needs the optional 'tts' extra. Install it "
+            "with `uv sync --extra tts` (or `pip install kokoro-onnx soundfile`), "
+            "or use a 'speech-api' profile instead."
+        ) from exc
+
+
+def _default_kokoro_dir() -> Path:
+    """Return the per-user Kokoro cache directory for the current OS.
+
+    Model files are never stored in the repository; they live in the user's
+    platform cache directory:
+
+    - Windows: ``%LOCALAPPDATA%\\agent-launcher\\kokoro``
+    - macOS:   ``~/Library/Caches/agent-launcher/kokoro``
+    - Linux/other: ``$XDG_CACHE_HOME/agent-launcher/kokoro``
+      (default ``~/.cache/agent-launcher/kokoro``)
+    """
+    if sys.platform == "win32":
+        base = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA")
+        if base:
+            return Path(base) / "agent-launcher" / "kokoro"
+        return Path.home() / "AppData" / "Local" / "agent-launcher" / "kokoro"
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Caches" / "agent-launcher" / "kokoro"
+    xdg_cache = os.environ.get("XDG_CACHE_HOME")
+    base = Path(xdg_cache) if xdg_cache else Path.home() / ".cache"
+    return base / "agent-launcher" / "kokoro"
+
+
+def _download_file(url: str, destination: Path) -> None:
+    """Download ``url`` to ``destination`` atomically (via a temp file)."""
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    temp_path = destination.with_name(destination.name + ".part")
+    logger.info("Downloading %s -> %s", url, destination)
+    try:
+        with (
+            httpx.stream(
+                "GET",
+                url,
+                follow_redirects=True,
+                timeout=SPEECH_API_TIMEOUT_SECONDS,
+            ) as response,
+            temp_path.open("wb") as handle,
+        ):
+            response.raise_for_status()
+            for chunk in response.iter_bytes(chunk_size=1024 * 1024):
+                handle.write(chunk)
+        os.replace(temp_path, destination)
+    except httpx.HTTPError as exc:
+        temp_path.unlink(missing_ok=True)
+        raise TTSError(f"Could not download {url}: {exc}") from exc
+    except OSError as exc:
+        temp_path.unlink(missing_ok=True)
+        raise TTSError(
+            f"Could not save downloaded Kokoro file to {destination}: {exc}"
+        ) from exc
+
+
+def _resolve_kokoro_paths(profile: Profile) -> tuple[Path, Path]:
+    """Resolve Kokoro model/voices files, auto-downloading defaults per OS.
+
+    Explicit paths (profile fields or environment variables) must already
+    exist. The default per-OS cache location is populated automatically on
+    first use from the official kokoro-onnx release URLs.
+    """
+    base = _default_kokoro_dir()
+    model_override = profile.model_path or os.environ.get(KOKORO_MODEL_PATH_ENV)
+    voices_override = profile.voices_path or os.environ.get(KOKORO_VOICES_PATH_ENV)
+    model_path = (
+        Path(model_override).expanduser()
+        if model_override
+        else base / KOKORO_MODEL_FILENAME
+    )
+    voices_path = (
+        Path(voices_override).expanduser()
+        if voices_override
+        else base / KOKORO_VOICES_FILENAME
+    )
+
+    targets = (
+        (model_path, model_override is not None, KOKORO_DOWNLOAD_URLS[0]),
+        (voices_path, voices_override is not None, KOKORO_DOWNLOAD_URLS[1]),
+    )
+    for path, is_explicit, url in targets:
+        if path.is_file():
+            continue
+        if is_explicit:
+            raise TTSError(
+                f"Kokoro file was not found at the configured path: {path}. "
+                f"Download it from {url} or unset the override to let the "
+                "launcher download it automatically into "
+                f"{base}."
+            )
+        _download_file(url, path)
+    return model_path, voices_path
+
+
+def _synthesize_kokoro(
+    profile: Profile,
+    text: str,
+    output: Path,
+    voice: str | None,
+    speed: float,
+    lang_override: str | None,
+) -> Path:
+    if not voice:
+        raise TTSError(
+            "The local Kokoro backend requires a 'voice' "
+            "(set it in the TTS profile or pass one at synthesis time)."
+        )
+    lang = resolve_kokoro_lang(lang_override or profile.lang, voice)
+    model_path, voices_path = _resolve_kokoro_paths(profile)
+    kokoro_module = _import_kokoro_onnx()
+    soundfile_module = _import_soundfile()
+
+    kokoro = kokoro_module.Kokoro(str(model_path), str(voices_path))
+    samples, sample_rate = kokoro.create(
+        text, voice=voice, speed=speed, lang=lang
+    )
+    output.parent.mkdir(parents=True, exist_ok=True)
+    soundfile_module.write(str(output), samples, sample_rate)
+    return output
+
+
+# --------------------------------------------------------------------------- #
+# Public API                                                                   #
+# --------------------------------------------------------------------------- #
+
+
+def synthesize(
+    profile: Profile,
+    text: str,
+    output_path: str | Path,
+    *,
+    voice: str | None = None,
+    speed: float | None = None,
+    lang: str | None = None,
+) -> Path:
+    """Synthesize ``text`` to ``output_path`` using a TTS ``profile``.
+
+    ``voice``/``speed``/``lang`` override the profile defaults when provided.
+    Raises :class:`TTSError` on invalid input or backend failures.
+    """
+    if profile.kind != "tts":
+        raise TTSError(
+            f"Profile {profile.key!r} is not a TTS profile (kind={profile.kind!r})."
+        )
+    if not text or not text.strip():
+        raise TTSError("Text to speak is empty.")
+
+    resolved_voice = voice if voice is not None else profile.voice
+    resolved_speed = speed if speed is not None else profile.speed
+    if resolved_speed <= 0:
+        raise TTSError("Speech speed must be positive.")
+
+    output = Path(output_path).expanduser()
+    if profile.provider == "kokoro":
+        return _synthesize_kokoro(
+            profile, text, output, resolved_voice, resolved_speed, lang
+        )
+    if profile.provider == "speech-api":
+        return _synthesize_speech_api(
+            profile, text, output, resolved_voice, resolved_speed
+        )
+    raise TTSError(f"Unsupported TTS provider: {profile.provider!r}.")
+
+
+__all__ = [
+    "TTSError",
+    "resolve_kokoro_lang",
+    "split_text",
+    "synthesize",
+]
