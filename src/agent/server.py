@@ -5,8 +5,9 @@ language (Java, TypeScript, Go, ...) can drive the launcher over HTTP instead
 of shelling out to the CLI.
 
 Endpoints cover the full feature set: model profiles, the NVIDIA rate-limit
-proxy lifecycle, writing ``opencode.json`` into any project directory, and
-launching OpenCode sessions (with the conversation monitor attached).
+proxy lifecycle, writing ``opencode.json`` into any project directory,
+launching OpenCode sessions (with the conversation monitor attached), and
+text-to-speech synthesis from a transcript (``POST /speak``).
 
 SECURITY: the API can write files and spawn processes. It binds to the
 loopback interface by default and must not be exposed beyond the local
@@ -35,6 +36,7 @@ from .constants import (
 )
 from .monitor import ConversationMonitor
 from .opencode_config import write_project_config
+from .tts import TTSError, synthesize
 
 logger = logging.getLogger(__name__)
 
@@ -54,12 +56,17 @@ _launched: list[subprocess.Popen[bytes]] = []
 
 
 class ProfileOut(BaseModel):
-    """A model profile."""
+    """A model profile (chat or TTS)."""
 
     key: str
+    kind: str
     provider: str
     model_name: str
     context_limit: int
+    voice: str | None = None
+    lang: str | None = None
+    speed: float = 1.0
+    base_url: str | None = None
 
 
 class HealthResponse(BaseModel):
@@ -145,6 +152,28 @@ class MonitorStopResponse(BaseModel):
     stopped: bool
 
 
+class SpeakRequest(BaseModel):
+    """Synthesize speech from text or a text/transcript file."""
+
+    profile: str
+    output_path: str
+    text: str | None = None
+    input_path: str | None = None
+    voice: str | None = None
+    speed: float | None = None
+    lang: str | None = None
+
+
+class SpeakResponse(BaseModel):
+    """Where the speech audio was written."""
+
+    output_path: str
+    bytes_written: int
+    profile: str
+    provider: str
+    model_name: str
+
+
 # --------------------------------------------------------------------------- #
 # Helpers                                                                     #
 # --------------------------------------------------------------------------- #
@@ -153,9 +182,14 @@ class MonitorStopResponse(BaseModel):
 def _profile_out(profile: Profile) -> ProfileOut:
     return ProfileOut(
         key=profile.key,
+        kind=profile.kind,
         provider=profile.provider,
         model_name=profile.model_name,
         context_limit=profile.context_limit,
+        voice=profile.voice,
+        lang=profile.lang,
+        speed=profile.speed,
+        base_url=profile.base_url,
     )
 
 
@@ -343,6 +377,58 @@ def create_app() -> FastAPI:
     def monitor_stop(request: MonitorStopRequest) -> MonitorStopResponse:
         directory = Path(request.directory).expanduser().resolve()
         return MonitorStopResponse(stopped=_stop_monitor(directory))
+
+    @app.post("/speak", response_model=SpeakResponse)
+    def speak(request: SpeakRequest) -> SpeakResponse:
+        profile = _load_profile_or_404(request.profile)
+        if profile.kind != "tts":
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"Profile {profile.key!r} is not a TTS profile "
+                    f"(kind={profile.kind!r})."
+                ),
+            )
+        if (request.text is None) == (request.input_path is None):
+            raise HTTPException(
+                status_code=400,
+                detail="Provide exactly one of 'text' or 'input_path'.",
+            )
+        text = request.text
+        if text is None:
+            assert request.input_path is not None
+            try:
+                text = (
+                    Path(request.input_path)
+                    .expanduser()
+                    .read_text(encoding="utf-8-sig")
+                )
+            except (OSError, UnicodeError) as exc:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Could not read input_path: {exc}",
+                ) from exc
+
+        output_path = Path(request.output_path).expanduser().resolve()
+        try:
+            written = synthesize(
+                profile,
+                text,
+                output_path,
+                voice=request.voice,
+                speed=request.speed,
+                lang=request.lang,
+            )
+        except (TTSError, OSError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        return SpeakResponse(
+            output_path=str(written),
+            bytes_written=written.stat().st_size,
+            profile=profile.key,
+            provider=profile.provider,
+            model_name=profile.model_name,
+        )
 
     return app
 

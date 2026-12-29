@@ -3,6 +3,7 @@
 Actions:
 - ``agent <profile>``            launch OpenCode (interactive picker if omitted)
 - ``agent list-profiles``        list the configured model profiles
+- ``agent speak --tts P ...``    synthesize text/transcript to a WAV with a TTS profile
 - ``agent stop-proxy``           stop the running NVIDIA rate-limit proxy
 - ``agent serve``                start the local HTTP API for other projects
 
@@ -20,6 +21,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Sequence
+from pathlib import Path
 from typing import Any, cast
 
 import typer
@@ -42,6 +44,7 @@ from .proxy import (
     start_proxy,
     wait_for_proxy,
 )
+from .tts import TTSError, synthesize
 from .ui import (
     Choice,
     Separator,
@@ -187,18 +190,101 @@ def _print_profiles() -> int:
     rows: list[list[str]] = []
     for key in sorted(profiles):
         profile = profiles[key]
-        rows.append(
-            [
-                key,
-                profile.provider,
-                profile.model_name,
-                f"{profile.context_limit:,}",
-            ]
-        )
+        if profile.kind == "tts":
+            voice_detail = profile.voice or ""
+            if profile.lang:
+                voice_detail = (
+                    f"{voice_detail} ({profile.lang})" if voice_detail else profile.lang
+                )
+            rows.append(
+                [
+                    key,
+                    profile.kind,
+                    profile.provider,
+                    profile.model_name,
+                    "-",
+                    voice_detail,
+                ]
+            )
+        else:
+            rows.append(
+                [
+                    key,
+                    profile.kind,
+                    profile.provider,
+                    profile.model_name,
+                    f"{profile.context_limit:,}",
+                    "",
+                ]
+            )
     print_table(
         "Available model profiles",
-        ["Key", "Provider", "Model", "Context limit"],
+        ["Key", "Kind", "Provider", "Model", "Context limit", "Voice (lang)"],
         rows,
+    )
+    return 0
+
+
+def _speak(
+    tts_profile: str | None,
+    text: str | None,
+    input_path: str | None,
+    output_path: str | None,
+    voice: str | None,
+    speed: float | None,
+    lang: str | None,
+) -> int:
+    """Synthesize text or a transcript file to a WAV using a TTS profile."""
+    if not tts_profile:
+        error("--tts <profile> is required for the 'speak' action.")
+        return 1
+    if not output_path:
+        error("--out <path> is required for the 'speak' action.")
+        return 1
+    if text is not None and input_path is not None:
+        error("Pass only one of --text or --in.")
+        return 1
+
+    if text is None:
+        if input_path is not None:
+            try:
+                text = Path(input_path).expanduser().read_text(encoding="utf-8-sig")
+            except (OSError, UnicodeError) as exc:
+                error(f"Could not read {input_path!r}: {exc}")
+                return 1
+        else:
+            if sys.stdin.isatty():
+                error("Provide text with --text, --in FILE, or pipe it on stdin.")
+                return 1
+            text = sys.stdin.read()
+
+    if not text.strip():
+        error("No text to speak.")
+        return 1
+
+    try:
+        profile = load_profile(tts_profile)
+    except ConfigError as exc:
+        error(str(exc))
+        return 1
+    if profile.kind != "tts":
+        error(
+            f"Profile {tts_profile!r} is not a TTS profile "
+            f"(its kind is {profile.kind!r})."
+        )
+        return 1
+
+    try:
+        written = synthesize(
+            profile, text, output_path, voice=voice, speed=speed, lang=lang
+        )
+    except (TTSError, OSError) as exc:
+        error(str(exc))
+        return 1
+
+    success(
+        f"Wrote speech to {written} ({written.stat().st_size:,} bytes) "
+        f"using [{profile.key}]."
     )
     return 0
 
@@ -379,7 +465,7 @@ def run(
         None,
         help=(
             "Model profile key from config.json (for example nvidia-glm or "
-            "qwen-3-vl-32k), or a maintenance action: stop-proxy / "
+            "qwen-3-vl-32k), or an action: speak / stop-proxy / "
             "list-profiles / serve."
         ),
     ),
@@ -399,18 +485,68 @@ def run(
         "--port",
         help="HTTP API port (used with the 'serve' action).",
     ),
+    tts_profile: str | None = typer.Option(
+        None,
+        "--tts",
+        help="TTS profile key from config.json (used with the 'speak' action).",
+    ),
+    text: str | None = typer.Option(
+        None, "--text", help="Text to speak (used with the 'speak' action)."
+    ),
+    input_path: str | None = typer.Option(
+        None,
+        "--in",
+        "--input",
+        help="Read the text/transcript to speak from a UTF-8 file ('speak' action).",
+    ),
+    output_path: str | None = typer.Option(
+        None,
+        "--out",
+        help="Write the generated WAV audio to this path ('speak' action).",
+    ),
+    voice: str | None = typer.Option(
+        None,
+        "--voice",
+        help="Override the TTS profile's voice (works for any language).",
+    ),
+    speed: float | None = typer.Option(
+        None, "--speed", help="Override the TTS speaking speed (default 1.0)."
+    ),
+    lang: str | None = typer.Option(
+        None,
+        "--lang",
+        help=(
+            "Override the TTS language tag, e.g. en-us, fr, ja "
+            "(for newer languages/voices the prefix can't infer)."
+        ),
+    ),
 ) -> None:
-    """Launch OpenCode with a model profile, or run a maintenance action.
+    """Launch OpenCode with a model profile, or run an action.
 
-    With no profile, an interactive picker is shown. The ``stop-proxy``,
-    ``list-profiles``, and ``serve`` actions can be passed as either a
-    positional argument or a flag, so ``mise run agent stop-proxy`` and
-    ``python -m agent --stop-proxy`` both work.
+    With no profile, an interactive picker is shown. The ``speak``,
+    ``stop-proxy``, ``list-profiles``, and ``serve`` actions are positional,
+    and ``stop-proxy`` / ``list-profiles`` also work as flags, so
+    ``mise run agent stop-proxy`` and ``python -m agent --stop-proxy`` both
+    work.
     """
     if list_profiles or profile == "list-profiles":
         raise typer.Exit(_print_profiles())
     if stop_proxy or profile == "stop-proxy":
         raise typer.Exit(_stop_proxy())
+    if profile == "speak":
+        logging.basicConfig(level=logging.INFO, format="%(message)s")
+        logging.getLogger("httpx").setLevel(logging.WARNING)
+        raise typer.Exit(
+            _speak(
+                tts_profile=tts_profile,
+                text=text,
+                input_path=input_path,
+                output_path=output_path,
+                voice=voice,
+                speed=speed,
+                lang=lang,
+            )
+        )
     if profile == "serve":
         from .server import run as run_server
 
@@ -444,13 +580,17 @@ def run(
             raise typer.Exit(1)
 
         try:
-            profiles = load_profiles()
+            all_profiles = load_profiles()
         except ConfigError as exc:
             error(str(exc))
             raise typer.Exit(1)
 
+        # TTS profiles are used with ``agent speak``, not OpenCode launches.
+        profiles = {
+            key: prof for key, prof in all_profiles.items() if prof.kind == "chat"
+        }
         if not profiles:
-            error("No model profiles are defined in config.json.")
+            error("No chat model profiles are defined in config.json.")
             raise typer.Exit(1)
 
         # Build grouped, metadata-rich choices for the profile picker.
@@ -499,6 +639,13 @@ def run(
         profile_obj = load_profile(profile)
     except ConfigError as exc:
         error(str(exc))
+        raise typer.Exit(1)
+
+    if profile_obj.kind != "chat":
+        error(
+            f"Profile {profile_obj.key!r} is a TTS profile; use "
+            f"`agent speak --tts {profile_obj.key} --text ... --out ...` instead."
+        )
         raise typer.Exit(1)
 
     if profile_obj.provider == "nvidia" and not os.environ.get("NVIDIA_API_KEY"):

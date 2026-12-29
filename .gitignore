@@ -18,6 +18,10 @@ wheels/
 mise.local.toml
 .env
 
+# Local TTS model files — never commit (auto-downloaded to the OS cache dir)
+kokoro-*.onnx
+voices-*.bin
+
 # Editors
 .vscode
 .idea

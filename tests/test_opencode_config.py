@@ -5,7 +5,9 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from agent.config import load_profile
+import pytest
+
+from agent.config import ConfigError, load_profile
 from agent.opencode_config import (
     OLLAMA_BASE_URL,
     model_selector,
@@ -55,6 +57,12 @@ def test_write_project_config_nvidia_profile_points_at_proxy(tmp_path: Path) -> 
     settings = config["providers"]["nvidia"]["settings"]
     assert settings["baseURL"] == "http://127.0.0.1:8000/v1"
     assert settings["apiKey"] == "local-proxy"
+
+
+def test_write_project_config_rejects_tts_profile(tmp_path: Path) -> None:
+    profile = load_profile("kokoro")
+    with pytest.raises(ConfigError, match="TTS profile"):
+        write_project_config(profile, tmp_path)
 
 
 def test_write_project_config_preserves_existing_keys(tmp_path: Path) -> None:

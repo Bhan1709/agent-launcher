@@ -81,6 +81,11 @@ def write_project_config(
     current working directory). Existing keys are preserved; only the profile
     -related sections are added or updated. Returns the config path.
     """
+    if profile.kind != "chat":
+        raise ConfigError(
+            f"Profile {profile.key!r} is a TTS profile (kind={profile.kind!r}) and "
+            "cannot be used as an OpenCode chat model."
+        )
     path = project_config_path(directory)
     config = _read_project_config(path)
     selector = model_selector(profile)

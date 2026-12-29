@@ -24,6 +24,13 @@
         "model_name": "moonshotai/kimi-k3.1-pro",
         "context_limit": 1048576
     },
+    "kokoro": {
+        "kind": "tts",
+        "provider": "kokoro",
+        "model_name": "kokoro-v1.0",
+        "voice": "af_heart",
+        "speed": 1.0
+    },
     "minimax-m3.1-flash": {
         "provider": "nvidia",
         "model_name": "minimaxai/minimax-m3.1-flash",
@@ -53,6 +60,13 @@
         "provider": "nvidia",
         "model_name": "nvidia/nemotron-3.5-super-vl-120b-a12b",
         "context_limit": 262144
+    },
+    "phonon": {
+        "kind": "tts",
+        "provider": "speech-api",
+        "base_url": "http://127.0.0.1:11434/v1",
+        "model_name": "phonon",
+        "voice": "default"
     },
     "qwen-3-vl-128k": {
         "provider": "ollama",
