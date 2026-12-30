@@ -2,9 +2,12 @@
 
 Two providers are supported, both cross-platform and not tied to any language:
 
-- ``kokoro``: local, in-process Kokoro TTS via ``kokoro-onnx`` (onnxruntime on
-  CPU; works on Windows, Linux, and macOS). Requires the optional ``tts``
-  extra plus the Kokoro model files (downloaded once).
+- ``kokoro``: local, in-process Kokoro TTS via ``kokoro-onnx`` and ONNX
+  Runtime. Uses the best available GPU execution provider first (CUDA, ROCm,
+  CoreML, DirectML, OpenVINO, QNN) and falls back to CPU automatically if no
+  GPU provider is available or GPU initialization/inference fails. Works on
+  Windows, Linux, and macOS. Requires the optional ``tts`` (CPU) or
+  ``tts-gpu`` (CUDA) extra plus the Kokoro model files (downloaded once).
 - ``speech-api``: any OpenAI-compatible ``POST /v1/audio/speech`` server (for
   example Kokoro-FastAPI, hangry-labs kokoroTTS, Ollama's ``phonon`` speech
   model, or a hosted endpoint). Only needs an HTTP client.
@@ -32,6 +35,7 @@ from .constants import (
     KOKORO_DOWNLOAD_URLS,
     KOKORO_MODEL_FILENAME,
     KOKORO_MODEL_PATH_ENV,
+    KOKORO_PROVIDER_ENV,
     KOKORO_VOICES_FILENAME,
     KOKORO_VOICES_PATH_ENV,
     SPEECH_API_CHUNK_CHARS,
@@ -81,6 +85,32 @@ _KOKORO_LANG_ALIASES: Final[dict[str, str]] = {
 
 # Sentence-ish boundary characters across scripts (Latin, CJK, ellipsis...).
 _SENTENCE_SPLIT_RE: Final = re.compile(r"(?<=[.!?。！？…；;\n])")
+
+# ONNX Runtime execution providers tried in order for local Kokoro TTS.
+# TensorRT is intentionally omitted: kokoro-onnx notes it cannot infer this
+# model's shapes and fails to load it. It can still be requested explicitly
+# through ONNX_PROVIDER.
+_KOKORO_CPU_PROVIDER: Final = "CPUExecutionProvider"
+_KOKORO_GPU_PROVIDERS: Final[tuple[str, ...]] = (
+    "CUDAExecutionProvider",
+    "ROCMExecutionProvider",
+    "MIGraphXExecutionProvider",
+    "CoreMLExecutionProvider",
+    "DmlExecutionProvider",
+    "OpenVINOExecutionProvider",
+    "QNNExecutionProvider",
+)
+_KOKORO_PROVIDER_ALIASES: Final[dict[str, str]] = {
+    "cpu": _KOKORO_CPU_PROVIDER,
+    "cuda": "CUDAExecutionProvider",
+    "rocm": "ROCMExecutionProvider",
+    "migraphx": "MIGraphXExecutionProvider",
+    "coreml": "CoreMLExecutionProvider",
+    "dml": "DmlExecutionProvider",
+    "directml": "DmlExecutionProvider",
+    "openvino": "OpenVINOExecutionProvider",
+    "qnn": "QNNExecutionProvider",
+}
 
 
 class TTSError(RuntimeError):
@@ -324,6 +354,17 @@ def _import_soundfile() -> Any:
         ) from exc
 
 
+def _import_onnxruntime() -> Any:
+    try:
+        return importlib.import_module("onnxruntime")
+    except ImportError as exc:  # pragma: no cover - depends on optional extra
+        raise TTSError(
+            "The local Kokoro backend needs the optional 'tts' extra. Install it "
+            "with `uv sync --extra tts` (or `uv sync --extra tts-gpu` for CUDA), "
+            "or use a 'speech-api' profile instead."
+        ) from exc
+
+
 def _default_kokoro_dir() -> Path:
     """Return the per-user Kokoro cache directory for the current OS.
 
@@ -415,6 +456,136 @@ def _resolve_kokoro_paths(profile: Profile) -> tuple[Path, Path]:
     return model_path, voices_path
 
 
+def _canonical_provider(raw_name: str, available: list[str]) -> str:
+    name = raw_name.strip()
+    if not name:
+        return ""
+    alias = _KOKORO_PROVIDER_ALIASES.get(name.lower())
+    if alias:
+        return alias
+    for provider in (*available, *_KOKORO_GPU_PROVIDERS):
+        if provider.lower() == name.lower():
+            return provider
+    return name
+
+
+def _with_cpu_fallback(providers: list[str]) -> list[str]:
+    ordered = [p for p in providers if p != _KOKORO_CPU_PROVIDER]
+    ordered.append(_KOKORO_CPU_PROVIDER)
+    return ordered
+
+
+def _kokoro_provider_candidates(onnxruntime: Any) -> list[str]:
+    """Return execution providers in priority order (GPU first, CPU last).
+
+    An ONNX_PROVIDER override (comma-separated names or short aliases such as
+    ``cpu``/``cuda``/``coreml``) wins when available. Otherwise the first
+    available accelerated provider is selected, followed by CPU for fallback
+    when no GPU provider exists at all.
+    """
+    try:
+        available = list(onnxruntime.get_available_providers())
+    except Exception as exc:  # noqa: BLE001 - fall back to CPU on any ORT error
+        logger.warning("Could not query ONNX Runtime providers: %s", exc)
+        return [_KOKORO_CPU_PROVIDER]
+    available_set = set(available)
+
+    requested = os.environ.get(KOKORO_PROVIDER_ENV, "").strip()
+    if requested:
+        selected: list[str] = []
+        for raw_name in requested.split(","):
+            name = _canonical_provider(raw_name, available)
+            if not name:
+                continue
+            if name in available_set:
+                if name not in selected:
+                    selected.append(name)
+            else:
+                logger.warning(
+                    "%s=%s is not available in this ONNX Runtime build "
+                    "(available: %s); ignoring it.",
+                    KOKORO_PROVIDER_ENV,
+                    name,
+                    ", ".join(available) or "<none>",
+                )
+        if selected:
+            return _with_cpu_fallback(selected)
+        logger.warning(
+            "No requested %s provider is available; using automatic "
+            "GPU-first selection.",
+            KOKORO_PROVIDER_ENV,
+        )
+
+    for provider in _KOKORO_GPU_PROVIDERS:
+        if provider in available_set:
+            return _with_cpu_fallback([provider])
+    return [_KOKORO_CPU_PROVIDER]
+
+
+def _preload_kokoro_gpu_dlls(onnxruntime: Any, providers: list[str]) -> None:
+    """Preload pip-installed CUDA/cuDNN DLLs before initializing CUDA."""
+    if "CUDAExecutionProvider" not in providers:
+        return
+    preload = getattr(onnxruntime, "preload_dlls", None)
+    if not callable(preload):
+        return
+    try:
+        preload(cuda=True, cudnn=True)
+    except Exception as exc:  # noqa: BLE001 - DLL preload is best effort
+        logger.debug("ONNX Runtime GPU DLL preload failed: %s", exc)
+
+
+def _session_providers(session: Any, default: list[str]) -> list[str]:
+    get_providers = getattr(session, "get_providers", None)
+    if callable(get_providers):
+        try:
+            active = list(get_providers())
+            if active:
+                return active
+        except Exception as exc:  # noqa: BLE001 - fall back to requested list
+            logger.debug("Could not read active ONNX Runtime providers: %s", exc)
+    return list(default)
+
+
+def _build_kokoro(
+    onnxruntime: Any,
+    kokoro_module: Any,
+    model_path: Path,
+    voices_path: Path,
+) -> tuple[Any, list[str]]:
+    """Create a Kokoro instance on GPU if possible, otherwise on CPU."""
+    providers = _kokoro_provider_candidates(onnxruntime)
+    _preload_kokoro_gpu_dlls(onnxruntime, providers)
+    try:
+        session = onnxruntime.InferenceSession(
+            str(model_path), providers=providers
+        )
+    except Exception as exc:
+        if providers == [_KOKORO_CPU_PROVIDER]:
+            raise TTSError(f"Could not load Kokoro model on CPU: {exc}") from exc
+        logger.warning(
+            "Could not initialize Kokoro on %s (%s); falling back to CPU.",
+            ", ".join(providers),
+            exc,
+        )
+        try:
+            session = onnxruntime.InferenceSession(
+                str(model_path), providers=[_KOKORO_CPU_PROVIDER]
+            )
+        except Exception as cpu_exc:
+            raise TTSError(
+                f"Could not load Kokoro model on CPU: {cpu_exc}"
+            ) from cpu_exc
+
+    active = _session_providers(session, providers)
+    logger.info("Kokoro execution providers: %s", ", ".join(active))
+    try:
+        kokoro = kokoro_module.Kokoro.from_session(session, str(voices_path))
+    except Exception as exc:
+        raise TTSError(f"Could not initialize Kokoro: {exc}") from exc
+    return kokoro, active
+
+
 def _synthesize_kokoro(
     profile: Profile,
     text: str,
@@ -432,11 +603,36 @@ def _synthesize_kokoro(
     model_path, voices_path = _resolve_kokoro_paths(profile)
     kokoro_module = _import_kokoro_onnx()
     soundfile_module = _import_soundfile()
+    onnxruntime = _import_onnxruntime()
 
-    kokoro = kokoro_module.Kokoro(str(model_path), str(voices_path))
-    samples, sample_rate = kokoro.create(
-        text, voice=voice, speed=speed, lang=lang
+    kokoro, active_providers = _build_kokoro(
+        onnxruntime, kokoro_module, model_path, voices_path
     )
+    try:
+        samples, sample_rate = kokoro.create(
+            text, voice=voice, speed=speed, lang=lang
+        )
+    except Exception as exc:
+        if active_providers == [_KOKORO_CPU_PROVIDER]:
+            raise TTSError(f"Kokoro synthesis failed on CPU: {exc}") from exc
+        logger.warning(
+            "Kokoro synthesis failed on %s (%s); retrying on CPU.",
+            ", ".join(active_providers),
+            exc,
+        )
+        try:
+            cpu_session = onnxruntime.InferenceSession(
+                str(model_path), providers=[_KOKORO_CPU_PROVIDER]
+            )
+            kokoro_cpu = kokoro_module.Kokoro.from_session(
+                cpu_session, str(voices_path)
+            )
+            samples, sample_rate = kokoro_cpu.create(
+                text, voice=voice, speed=speed, lang=lang
+            )
+        except Exception as cpu_exc:
+            raise TTSError(f"Kokoro synthesis failed: {cpu_exc}") from cpu_exc
+
     output.parent.mkdir(parents=True, exist_ok=True)
     soundfile_module.write(str(output), samples, sample_rate)
     return output

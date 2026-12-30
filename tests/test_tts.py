@@ -312,17 +312,47 @@ def test_synthesize_rejects_empty_text(tmp_path: Path) -> None:
 # --------------------------------------------------------------------------- #
 
 
-def _fake_kokoro_modules(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+def _fake_kokoro_modules(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    available_providers: tuple[str, ...] = ("CPUExecutionProvider",),
+    failing_session_providers: tuple[str, ...] | None = None,
+    failing_create_providers: tuple[str, ...] | None = None,
+) -> dict[str, Any]:
     captured: dict[str, Any] = {}
+    monkeypatch.delenv("ONNX_PROVIDER", raising=False)
+
+    class _FakeSession:
+        def __init__(self, model_path: str, providers: list[str]) -> None:
+            self.model_path = model_path
+            self.providers = list(providers)
+
+        def get_providers(self) -> list[str]:
+            return list(self.providers)
 
     class _FakeKokoro:
-        def __init__(self, model_path: str, voices_path: str) -> None:
-            captured["model_path"] = model_path
+        def __init__(self, session: _FakeSession, voices_path: str) -> None:
+            self.session = session
+            captured["model_path"] = session.model_path
             captured["voices_path"] = voices_path
+            captured.setdefault("instance_providers", []).append(
+                list(session.providers)
+            )
+
+        @classmethod
+        def from_session(
+            cls, session: _FakeSession, voices_path: str
+        ) -> Self:
+            return cls(session, voices_path)
 
         def create(
             self, text: str, *, voice: str, speed: float, lang: str
         ) -> tuple[list[float], int]:
+            if (
+                failing_create_providers is not None
+                and self.session.providers == list(failing_create_providers)
+            ):
+                raise RuntimeError("GPU inference failed")
             captured["create"] = {
                 "text": text,
                 "voice": voice,
@@ -330,6 +360,24 @@ def _fake_kokoro_modules(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
                 "lang": lang,
             }
             return [0.0, 0.5], 24000
+
+    class _FakeRuntime:
+        def get_available_providers(self) -> list[str]:
+            return list(available_providers)
+
+        def preload_dlls(self, **kwargs: Any) -> None:
+            captured["preload_dlls"] = kwargs
+
+        def InferenceSession(
+            self, model_path: str, *, providers: list[str]
+        ) -> _FakeSession:
+            captured.setdefault("session_providers", []).append(list(providers))
+            if (
+                failing_session_providers is not None
+                and list(providers) == list(failing_session_providers)
+            ):
+                raise RuntimeError("GPU session init failed")
+            return _FakeSession(model_path, providers)
 
     def fake_write(path: str, samples: list[float], sample_rate: int) -> None:
         captured["write"] = {
@@ -344,6 +392,7 @@ def _fake_kokoro_modules(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     monkeypatch.setattr(
         tts, "_import_soundfile", lambda: SimpleNamespace(write=fake_write)
     )
+    monkeypatch.setattr(tts, "_import_onnxruntime", lambda: _FakeRuntime())
     return captured
 
 
@@ -494,3 +543,164 @@ def test_kokoro_requires_voice(tmp_path: Path) -> None:
     profile = _kokoro_profile(voice=None, lang="en-us")
     with pytest.raises(TTSError, match="requires a 'voice'"):
         synthesize(profile, "Hi", tmp_path / "out.wav")
+
+
+def _write_kokoro_inputs(tmp_path: Path) -> tuple[Path, Path]:
+    model_file = tmp_path / "kokoro-v1.0.onnx"
+    voices_file = tmp_path / "voices-v1.0.bin"
+    model_file.write_bytes(b"model")
+    voices_file.write_bytes(b"voices")
+    return model_file, voices_file
+
+
+def test_kokoro_prefers_gpu_provider_and_keeps_cpu_fallback(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    captured = _fake_kokoro_modules(
+        monkeypatch,
+        available_providers=("CPUExecutionProvider", "CUDAExecutionProvider"),
+    )
+    model_file, voices_file = _write_kokoro_inputs(tmp_path)
+    profile = _kokoro_profile(
+        model_path=str(model_file), voices_path=str(voices_file)
+    )
+
+    synthesize(profile, "Hello", tmp_path / "out.wav")
+
+    assert captured["session_providers"] == [
+        ["CUDAExecutionProvider", "CPUExecutionProvider"]
+    ]
+    assert captured["preload_dlls"] == {"cuda": True, "cudnn": True}
+    assert captured["write"]["path"] == str(tmp_path / "out.wav")
+
+
+@pytest.mark.parametrize(
+    ("available", "expected"),
+    [
+        (
+            ("TensorrtExecutionProvider", "CUDAExecutionProvider", "CPUExecutionProvider"),
+            "CUDAExecutionProvider",
+        ),
+        (
+            ("CPUExecutionProvider", "CoreMLExecutionProvider"),
+            "CoreMLExecutionProvider",
+        ),
+        (
+            ("DmlExecutionProvider", "CPUExecutionProvider"),
+            "DmlExecutionProvider",
+        ),
+        (
+            ("AzureExecutionProvider", "CPUExecutionProvider"),
+            "CPUExecutionProvider",
+        ),
+    ],
+)
+def test_kokoro_gpu_provider_selection_priority(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    available: tuple[str, ...],
+    expected: str,
+) -> None:
+    captured = _fake_kokoro_modules(
+        monkeypatch, available_providers=available
+    )
+    model_file, voices_file = _write_kokoro_inputs(tmp_path)
+    profile = _kokoro_profile(
+        model_path=str(model_file), voices_path=str(voices_file)
+    )
+
+    synthesize(profile, "Hello", tmp_path / "out.wav")
+
+    assert captured["session_providers"][0][0] == expected
+    assert captured["session_providers"][0][-1] == "CPUExecutionProvider"
+
+
+def test_kokoro_gpu_session_failure_falls_back_to_cpu(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    gpu_providers = ("CUDAExecutionProvider", "CPUExecutionProvider")
+    captured = _fake_kokoro_modules(
+        monkeypatch,
+        available_providers=("CUDAExecutionProvider", "CPUExecutionProvider"),
+        failing_session_providers=gpu_providers,
+    )
+    model_file, voices_file = _write_kokoro_inputs(tmp_path)
+    profile = _kokoro_profile(
+        model_path=str(model_file), voices_path=str(voices_file)
+    )
+
+    synthesize(profile, "Hello", tmp_path / "out.wav")
+
+    assert captured["session_providers"] == [
+        list(gpu_providers),
+        ["CPUExecutionProvider"],
+    ]
+    assert captured["instance_providers"] == [["CPUExecutionProvider"]]
+    assert captured["write"]["sample_rate"] == 24000
+
+
+def test_kokoro_gpu_inference_failure_retries_on_cpu(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    gpu_providers = ("CUDAExecutionProvider", "CPUExecutionProvider")
+    captured = _fake_kokoro_modules(
+        monkeypatch,
+        available_providers=("CUDAExecutionProvider", "CPUExecutionProvider"),
+        failing_create_providers=gpu_providers,
+    )
+    model_file, voices_file = _write_kokoro_inputs(tmp_path)
+    profile = _kokoro_profile(
+        model_path=str(model_file), voices_path=str(voices_file)
+    )
+
+    synthesize(profile, "Hello", tmp_path / "out.wav")
+
+    assert captured["session_providers"] == [
+        list(gpu_providers),
+        ["CPUExecutionProvider"],
+    ]
+    assert captured["instance_providers"] == [
+        list(gpu_providers),
+        ["CPUExecutionProvider"],
+    ]
+    assert captured["create"]["text"] == "Hello"
+    assert captured["write"]["sample_rate"] == 24000
+
+
+def test_kokoro_provider_override_forces_cpu(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    captured = _fake_kokoro_modules(
+        monkeypatch,
+        available_providers=("CUDAExecutionProvider", "CPUExecutionProvider"),
+    )
+    monkeypatch.setenv("ONNX_PROVIDER", "cpu")
+    model_file, voices_file = _write_kokoro_inputs(tmp_path)
+    profile = _kokoro_profile(
+        model_path=str(model_file), voices_path=str(voices_file)
+    )
+
+    synthesize(profile, "Hello", tmp_path / "out.wav")
+
+    assert captured["session_providers"] == [["CPUExecutionProvider"]]
+    assert "preload_dlls" not in captured
+
+
+def test_kokoro_unknown_provider_override_falls_back_to_auto(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    captured = _fake_kokoro_modules(
+        monkeypatch,
+        available_providers=("CUDAExecutionProvider", "CPUExecutionProvider"),
+    )
+    monkeypatch.setenv("ONNX_PROVIDER", "DoesNotExist")
+    model_file, voices_file = _write_kokoro_inputs(tmp_path)
+    profile = _kokoro_profile(
+        model_path=str(model_file), voices_path=str(voices_file)
+    )
+
+    synthesize(profile, "Hello", tmp_path / "out.wav")
+
+    assert captured["session_providers"] == [
+        ["CUDAExecutionProvider", "CPUExecutionProvider"]
+    ]

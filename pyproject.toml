@@ -1,6 +1,6 @@
 [project]
 name = "agent-launcher"
-version = "0.3.0"
+version = "0.4.0"
 description = "Standalone OpenCode agent launcher: model profiles, NVIDIA rate-limit proxy, conversation monitor, and a language-agnostic CLI + HTTP API."
 readme = "README.md"
 authors = [
@@ -21,8 +21,19 @@ dependencies = [
 agent = "agent.cli:main"
 
 [project.optional-dependencies]
+# CPU runtime (and CoreML for GPU acceleration on Apple Silicon with the stock
+# macOS arm64 onnxruntime wheel).
 tts = [
     "kokoro-onnx>=0.7.0",
+    "onnxruntime>=1.32.0",
+    "soundfile>=0.14.0",
+]
+# GPU-first runtime: CUDA/cuDNN wheels on Windows x64 and Linux; macOS and
+# Windows arm64 fall back to the stock onnxruntime package (CoreML / CPU).
+tts-gpu = [
+    "kokoro-onnx>=0.7.0",
+    "onnxruntime>=1.32.0; sys_platform == 'darwin' or (sys_platform == 'win32' and platform_machine != 'AMD64')",
+    "onnxruntime-gpu[cuda,cudnn]>=1.32.0; sys_platform == 'linux' or (sys_platform == 'win32' and platform_machine == 'AMD64')",
     "soundfile>=0.14.0",
 ]
 
@@ -34,6 +45,18 @@ build-backend = "uv_build"
 module-name = "agent"
 
 [tool.mypy]
+
+[tool.uv]
+# kokoro-onnx hard-depends on the CPU `onnxruntime` package. We declare the
+# runtime explicitly in the `tts` / `tts-gpu` extras so the GPU fork never
+# installs the CPU package alongside `onnxruntime-gpu` (both write to the same
+# `onnxruntime/` directory and the CPU one would clobber the GPU binaries).
+exclude-dependencies = [
+    { package = { name = "kokoro-onnx" }, dependencies = ["onnxruntime"] },
+]
+conflicts = [
+    [{ extra = "tts" }, { extra = "tts-gpu" }],
+]
 
 [tool.pytest.ini_options]
 addopts = "-ra"
