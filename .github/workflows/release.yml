@@ -100,7 +100,7 @@ jobs:
         uses: astral-sh/setup-uv@v3
 
       - name: Build standalone executable
-        run: uv run --extra tts --with "pyinstaller>=6.15" python scripts/build_standalone.py --out-dir dist
+        run: uv run --extra tts-gpu --with "pyinstaller>=6.15" python scripts/build_standalone.py --out-dir dist
 
       - name: Upload standalone archive
         uses: actions/upload-artifact@v4

@@ -31,6 +31,9 @@ KOKORO_MODEL_FILENAME: Final = "kokoro-v1.0.onnx"
 KOKORO_VOICES_FILENAME: Final = "voices-v1.0.bin"
 KOKORO_MODEL_PATH_ENV: Final = "KOKORO_MODEL_PATH"
 KOKORO_VOICES_PATH_ENV: Final = "KOKORO_VOICES_PATH"
+# Optional ONNX Runtime execution provider override for local Kokoro TTS, e.g.
+# ONNX_PROVIDER=CPUExecutionProvider (comma-separated provider names allowed).
+KOKORO_PROVIDER_ENV: Final = "ONNX_PROVIDER"
 KOKORO_DOWNLOAD_URLS: Final = (
     "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.1/kokoro-v1.0.onnx",
     "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.1/voices-v1.0.bin",
